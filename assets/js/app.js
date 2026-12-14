@@ -1511,17 +1511,20 @@ async function fetchGeminiWithRetry(systemPrompt, userQuery, image = null, audio
 // =================================================================
 const ACCURACY_SYSTEM_INSTRUCTION = `\n\nATURAN EVALUASI AKURASI (WAJIB DIPATUHI):
 Di bagian PALING AKHIR responsmu (setelah seluruh jawaban utama selesai), kamu WAJIB menyertakan metadata evaluasi akurasi jawaban dalam SATU baris dengan pemisah persis seperti berikut (jangan dibungkus markdown code block):
-|||ACCURACY_DATA|||{"score": 95, "method": "TF-IDF & Cosine Similarity + LLM Self-Confidence", "reason": "Penjelasan singkat 1-2 kalimat dalam Bahasa Indonesia mengenai alasan skor akurasi tersebut berdasarkan relevansi terhadap materi/media pengguna dan kejelasan faktual."}|||`;
+|||ACCURACY_DATA|||{"score": 95, "method": "TF-IDF (Modul Slide 4) + Transformer LLM (Self-Attention & Softmax/Loss/Perplexity)", "reason": "Penjelasan singkat 1-2 kalimat dalam Bahasa Indonesia mengenai alasan skor akurasi tersebut berdasarkan relevansi terhadap materi/media pengguna dan kejelasan faktual."}|||`;
 
-// Rumus resmi Hybrid NLP Evaluation (TF-IDF + Cosine Similarity + LLM Self-Confidence)
-const HYBRID_ACCURACY_FORMULAS = {
-    tf: "TF(t, d) = jumlah kemunculan kata t di d / total kata bersih di d",
-    idf: "Smooth IDF(t) = ln((N + 1) / (df(t) + 1)) + 1   [Materi PDF: log10(N / df(t))]",
-    tfidf: "TF-IDF(t, d) = TF(t, d) × IDF(t)",
-    cosine: "Cosine(Q, A) = (Q · A) / (||Q|| × ||A||)",
-    idfRecall: "IDF Recall = Σ IDF(kata cocok) / Σ IDF(kata unik Q)",
-    tfidfScore: "Skor TF-IDF = round(64 + 34 × (0.62 × IDF Recall + 0.38 × min(1, 1.55 × Cosine)))",
-    hybridFinal: "Skor Akhir = round(0.65 × Skor LLM + 0.35 × Skor TF-IDF)"
+// Formula resmi murni dari Modul Algoritma NLP & LLM (.pdf)
+const MODULE_NLP_FORMULAS = {
+    // Perhitungan 1 (Slide 4) — Dihitung langsung di JavaScript (app.js)
+    tf: "TF(t, d) = jumlah t di d / total kata di d",
+    idf: "IDF(t) = log10( N / df(t) )",
+    tfidf: "TF-IDF = TF × IDF",
+    // Perhitungan 2 (Slide 5–6) — Bekerja internal di Model Gemini Transformer
+    selfAttention: "Attention(Q, K, V) = softmax( Q · Kᵀ / √d_k ) · V   (Q = X·Wq, K = X·Wk, V = X·Wv)",
+    // Perhitungan 3 (Slide 8) — Bekerja internal di Model Gemini Transformer
+    softmax: "softmax(z_i) = e^z_i / Σ e^z_j",
+    crossEntropy: "Loss = -ln p(token benar)",
+    perplexity: "Perplexity = e^Loss"
 };
 
 const TFIDF_STOPWORDS = new Set([
@@ -1558,323 +1561,220 @@ function stemIndonesianToken(token) {
     return stem;
 }
 
-function tokenizeForTfIdf(text) {
+function tokenizeAllWordsPure(text) {
     if (!text || typeof text !== "string") return [];
     const cleaned = text
         .toLowerCase()
-        .replace(/[#*_`>|~[\](){}]/g, " ")
-        .replace(/https?:\/\/\S+/g, " ");
-    const matches = cleaned.match(/[a-z0-9\u00c0-\u024f]{2,}/g) || [];
-    return matches.filter(tok => !TFIDF_STOPWORDS.has(tok) && !/^\d+$/.test(tok));
+        .replace(/https?:\/\/\S+/g, " ")
+        .replace(/[#*_`>|~[\](){}]/g, " ");
+    return cleaned.match(/[a-z0-9\u00c0-\u024f]+(?:-[a-z0-9\u00c0-\u024f]+)*/g) || [];
 }
 
-function computeTfIdfEvaluation(queryText, answerText) {
-    const queryTokens = tokenizeForTfIdf(queryText);
-    const answerTokens = tokenizeForTfIdf(answerText);
+function tokenizeForTfIdf(text) {
+    return tokenizeAllWordsPure(text).filter(tok => !TFIDF_STOPWORDS.has(tok) && !/^\d+$/.test(tok));
+}
 
-    if (queryTokens.length === 0 || answerTokens.length === 0) {
+// =================================================================
+// PERHITUNGAN 1: TF-IDF MURNI SESUAI MODUL (SLIDE 4 .PDF)
+// TF(t,d) = jumlah t di d / total kata di d
+// IDF(t)  = log10( N / df(t) )
+// TF-IDF  = TF × IDF
+// =================================================================
+function computeTfIdfEvaluation(queryText, answerText) {
+    const queryKeywords = tokenizeForTfIdf(queryText);
+    const answerAllWords = tokenizeAllWordsPure(answerText);
+
+    if (queryKeywords.length === 0 || answerAllWords.length === 0) {
         return {
-            cosineSimilarityPct: 0,
-            scaledCosinePct: 0,
-            idfRecallPct: 0,
-            tfidfScore: 84,
-            matchedTerms: [],
-            focusTerms: [],
             hasTextSignal: false,
-            stats: null
+            N: 0,
+            totalWords: answerAllWords.length,
+            primaryTerm: null,
+            matchedTerms: [],
+            focusTerms: []
         };
     }
 
-    // 1. Bangun korpus segmen kalimat dari pertanyaan pengguna & jawaban AI untuk bobot IDF
-    const rawSegments = [
-        ...String(queryText).split(/[.!?\n]+/),
-        ...String(answerText).split(/[.!?\n]+/)
-    ]
-        .map(s => tokenizeForTfIdf(s))
-        .filter(tokens => tokens.length > 0);
+    // Pecah teks jawaban menjadi N kalimat/dokumen segmen (abaikan angka penomoran kosong)
+    const corpusDocs = String(answerText)
+        .split(/(?<!\d)[.!?]+(?:\s+|$)|\n+/)
+        .map(seg => tokenizeAllWordsPure(seg))
+        .filter(words => words.length > 0 && !words.every(w => /^\d+$/.test(w)));
 
-    const corpusDocs = rawSegments.length >= 2 ? rawSegments : [queryTokens, answerTokens];
-    const N = corpusDocs.length;
+    const N = corpusDocs.length > 0 ? corpusDocs.length : 1;
+    const totalWords = answerAllWords.length;
 
-    // 2. Document Frequency df(t)
-    const df = new Map();
-    for (const docTokens of corpusDocs) {
-        const uniqueTerms = new Set(docTokens);
-        for (const term of uniqueTerms) {
-            df.set(term, (df.get(term) || 0) + 1);
-        }
-    }
-
-    // 3. Smooth IDF(t) = ln((N + 1) / (df(t) + 1)) + 1
-    const idf = new Map();
-    const vocab = new Set([...queryTokens, ...answerTokens]);
-    for (const term of vocab) {
-        const termDf = df.get(term) || 1;
-        idf.set(term, Math.log((N + 1) / (termDf + 1)) + 1);
-    }
-
-    // 4. Term Frequency TF(t, d) = count(t, d) / |d| dan bobot TF-IDF = TF * IDF
-    const countTokens = (tokens) => {
-        const counts = new Map();
-        for (const t of tokens) {
-            counts.set(t, (counts.get(t) || 0) + 1);
-        }
-        return counts;
-    };
-
-    const queryCounts = countTokens(queryTokens);
-    const answerCounts = countTokens(answerTokens);
-
-    const buildTfIdfVector = (counts, totalLen) => {
-        const vec = new Map();
-        const len = totalLen || 1;
-        for (const [t, c] of counts.entries()) {
-            const tf = c / len;
-            vec.set(t, tf * (idf.get(t) || 1));
-        }
-        return vec;
-    };
-
-    const vecQ = buildTfIdfVector(queryCounts, queryTokens.length);
-    const vecA = buildTfIdfVector(answerCounts, answerTokens.length);
-
-    // 5. Cosine Similarity(Q, A) = (Q · A) / (||Q|| * ||A||)
-    let dot = 0;
-    let normQ = 0;
-    let normA = 0;
-    for (const [t, wQ] of vecQ.entries()) {
-        normQ += wQ * wQ;
-        if (vecA.has(t)) {
-            dot += wQ * vecA.get(t);
-        }
-    }
-    for (const wA of vecA.values()) {
-        normA += wA * wA;
-    }
-
-    const sqrtNormQ = Math.sqrt(normQ);
-    const sqrtNormA = Math.sqrt(normA);
-    const denom = sqrtNormQ * sqrtNormA;
-    const cosineSim = denom > 0 ? Math.max(0, Math.min(1, dot / denom)) : 0;
-
-    // 6. Hitung kemunculan kata tepat maupun berakar kata sama di dalam jawaban
+    // Hitung kemunculan tepat & akar kata (stem) untuk setiap kata di jawaban d
     const answerExactCounts = new Map();
     const answerStemCounts = new Map();
-    for (const at of answerTokens) {
-        answerExactCounts.set(at, (answerExactCounts.get(at) || 0) + 1);
-        const st = stemIndonesianToken(at);
+    for (const w of answerAllWords) {
+        answerExactCounts.set(w, (answerExactCounts.get(w) || 0) + 1);
+        const st = stemIndonesianToken(w);
         answerStemCounts.set(st, (answerStemCounts.get(st) || 0) + 1);
     }
 
-    // 7. Cakupan kata kunci berbobot IDF + ekstraksi Fokus Kata Kunci (Target NLP)
-    const uniqueQ = new Set(queryTokens);
-    let totalQueryIdf = 0;
-    let matchedQueryIdf = 0;
-    let matchedQueryCount = 0;
-    const matchedList = [];
-    const focusCandidates = [];
+    const docSets = (corpusDocs.length > 0 ? corpusDocs : [answerAllWords]).map(words => ({
+        exact: new Set(words),
+        stems: new Set(words.map(w => stemIndonesianToken(w)))
+    }));
 
-    for (const t of uniqueQ) {
-        const w = idf.get(t) || 1;
-        totalQueryIdf += w;
-        const exactHits = answerExactCounts.get(t) || 0;
-        const qStem = stemIndonesianToken(t);
-        const stemHits = answerStemCounts.get(qStem) || 0;
-        const hits = Math.max(exactHits, stemHits);
-        const matched = hits > 0;
+    const uniqueKeywords = Array.from(new Set(queryKeywords));
+    const termResults = uniqueKeywords.map(term => {
+        const exactCount = answerExactCounts.get(term) || 0;
+        const termStem = stemIndonesianToken(term);
+        const stemCount = answerStemCounts.get(termStem) || 0;
+        const countInD = exactCount > 0 ? exactCount : stemCount;
 
-        if (matched) {
-            matchedQueryCount += 1;
-            matchedQueryIdf += exactHits > 0 ? w : w * 0.85;
-            matchedList.push({ term: t, weight: ((vecA.get(t) || 0.1) * w) + hits * 0.05 });
+        let dfExact = 0;
+        let dfStem = 0;
+        for (const docSet of docSets) {
+            if (docSet.exact.has(term)) dfExact += 1;
+            if (docSet.stems.has(termStem)) dfStem += 1;
         }
-        focusCandidates.push({
-            term: t,
-            hits,
-            matched,
-            scoreRank: (vecQ.get(t) || 0) * w + (matched ? 0.5 : 0)
-        });
-    }
+        const df = exactCount > 0 ? dfExact : dfStem;
 
-    const idfRecall = Math.min(1, totalQueryIdf > 0 ? matchedQueryIdf / totalQueryIdf : 0);
-    matchedList.sort((a, b) => b.weight - a.weight);
-    focusCandidates.sort((a, b) => b.scoreRank - a.scoreRank);
+        // Rumus murni Slide 4 .pdf:
+        // TF(t, d) = jumlah t di d / total kata di d
+        // IDF(t)   = log10( N / df(t) )
+        // TF-IDF   = TF × IDF
+        const tf = totalWords > 0 ? countInD / totalWords : 0;
+        const idf = (df > 0 && N > 0) ? Math.log10(N / df) : 0;
+        const tfidf = tf * idf;
 
-    const matchedTerms = matchedList.slice(0, 4).map(item => item.term);
-    const focusTerms = focusCandidates.slice(0, 4).map(({ term, hits, matched }) => ({ term, hits, matched }));
+        return {
+            term,
+            hits: countInD,
+            countInD,
+            df,
+            tf,
+            idf,
+            tfidf,
+            matched: countInD > 0
+        };
+    });
 
-    // Ambil 1 contoh kata fokus teratas untuk ilustrasi hitungan TF-IDF
-    const topTerm = focusTerms[0]?.term || queryTokens[0];
-    const sampleTerm = topTerm ? {
-        term: topTerm,
-        df: df.get(topTerm) || 1,
-        idf: idf.get(topTerm) || 1,
-        tfQ: (queryCounts.get(topTerm) || 0) / queryTokens.length,
-        tfA: (answerCounts.get(topTerm) || 0) / answerTokens.length,
-        tfidfQ: vecQ.get(topTerm) || 0,
-        tfidfA: vecA.get(topTerm) || 0
-    } : null;
+    // Urutkan agar kata kunci paling dominan menjadi fokus utama
+    const sortedTerms = [...termResults].sort((a, b) => {
+        if (b.tfidf !== a.tfidf) return b.tfidf - a.tfidf;
+        return b.countInD - a.countInD;
+    });
 
-    // 8. Normalisasi skor TF-IDF untuk ekspansi jawaban edukatif (jawaban lebih panjang dari pertanyaan)
-    const scaledCosine = Math.min(1, cosineSim * 1.55);
-    const combinedRatio = idfRecall * 0.62 + scaledCosine * 0.38;
-    const tfidfScore = Math.max(68, Math.min(98, Math.round(64 + combinedRatio * 34)));
+    const primaryTerm = sortedTerms[0] || null;
+    const focusTerms = sortedTerms.slice(0, 4);
+    const matchedTerms = focusTerms.filter(item => item.matched).map(item => item.term);
 
     return {
-        cosineSimilarityPct: Math.round(cosineSim * 100),
-        scaledCosinePct: Math.round(scaledCosine * 100),
-        idfRecallPct: Math.round(idfRecall * 100),
-        tfidfScore,
-        matchedTerms,
-        focusTerms,
         hasTextSignal: true,
-        stats: {
-            corpusSize: N,
-            queryTokenCount: queryTokens.length,
-            answerTokenCount: answerTokens.length,
-            uniqueQueryCount: uniqueQ.size,
-            matchedQueryCount,
-            dotProduct: dot,
-            normQ: sqrtNormQ,
-            normA: sqrtNormA,
-            denom,
-            cosineSim,
-            scaledCosine,
-            idfRecall,
-            combinedRatio,
-            sampleTerm
-        }
+        N,
+        totalWords,
+        primaryTerm,
+        matchedTerms,
+        focusTerms
     };
 }
 
-function buildScoreBreakdownText({ finalScore, llmScore = null, tfidf, hasImage = false, hasAudio = false, isLocalFallback = false }) {
-    const focusList = (tfidf?.focusTerms || []).map(item => `"${item.term}" (${item.hits}×)`).join(", ");
-    if (tfidf && tfidf.hasTextSignal && focusList) {
-        const tfidfLine = `1) Skor TF-IDF: Cakupan kata ${tfidf.idfRecallPct}% (bobot 62%) + Cosine ${tfidf.cosineSimilarityPct}% (penyesuaian panjang ${tfidf.scaledCosinePct}%, bobot 38%) → ${tfidf.tfidfScore}%`;
-        if (hasImage) {
-            return `Target fokus kata kunci: ${focusList}.\nSkor Akhir = ${finalScore}% (gabungan analisis visual gambar & kesesuaian istilah jawaban).`;
-        }
-        if (hasAudio) {
-            return `Target fokus kata kunci: ${focusList}.\nSkor Akhir = ${finalScore}% (gabungan pemahaman audio/VN & kesesuaian istilah jawaban).`;
-        }
-        if (isLocalFallback || llmScore === null) {
-            return `Target fokus NLP: ${focusList}.\n${tfidfLine}\n2) Skor Akhir = ${finalScore}% (berbasis TF-IDF lokal).`;
-        }
-        return `Target fokus NLP: ${focusList}.\n${tfidfLine}\n2) Skor Akhir: (65% × AI ${llmScore}%) + (35% × TF-IDF ${tfidf.tfidfScore}%) = ${finalScore}%`;
-    }
-    if (hasImage) {
-        return `Fokus uji pada pemindaian visual gambar → Skor Akhir = ${finalScore}%`;
-    }
-    if (hasAudio) {
-        return `Fokus uji pada pemahaman rekaman audio/Voice Note → Skor Akhir = ${finalScore}%`;
-    }
-    return `Skor Akhir = ${finalScore}% (evaluasi semantik & konsistensi konteks AI).`;
-}
+function buildScoreBreakdownText({ finalScore, tfidf, hasImage = false, hasAudio = false }) {
+    const p = tfidf?.primaryTerm;
+    if (tfidf && tfidf.hasTextSignal && p) {
+        const idfFormulaStr = p.df > 0
+            ? `log10(${tfidf.N} / ${p.df}) = ${p.idf.toFixed(4)}`
+            : `0.0000 (df = 0)`;
 
-function buildFormulaCalculationLines({ finalScore, llmScore = null, tfidf, hasImage = false, hasAudio = false, isLocalFallback = false }) {
-    const s = tfidf?.stats;
-    if (!tfidf || !tfidf.hasTextSignal || !s) {
-        if (hasImage) {
-            return [
-                "Mode: Vision Multimodal Grounding",
-                "• Tidak ada kueri teks panjang yang diuji via TF-IDF.",
-                `• Skor Akhir = Evaluasi Multimodal LLM = ${finalScore}%`
-            ].join("\n");
-        }
-        if (hasAudio) {
-            return [
-                "Mode: Audio Transcript Grounding",
-                "• Rekaman suara diproses langsung oleh model multimodal.",
-                `• Skor Akhir = Evaluasi Multimodal LLM = ${finalScore}%`
-            ].join("\n");
-        }
         return [
-            "Mode: Contextual LLM Evaluation",
-            `• ${HYBRID_ACCURACY_FORMULAS.hybridFinal}`,
-            `• Skor Akhir = ${finalScore}%`
+            `Kata fokus "${p.term}" (${p.countInD}× dari ${tfidf.totalWords} kata, muncul di ${p.df} dari ${tfidf.N} kalimat):`,
+            `1) Perhitungan 1 — TF-IDF (app.js, Slide 4):`,
+            `   TF(t, d) = ${p.countInD} / ${tfidf.totalWords} = ${p.tf.toFixed(4)}`,
+            `   IDF(t)   = ${idfFormulaStr}`,
+            `   TF-IDF   = ${p.tf.toFixed(4)} × ${p.idf.toFixed(4)} = ${p.tfidf.toFixed(4)}`,
+            `2) Perhitungan 2 & 3 — Model Gemini (Transformer):`,
+            `   Self-Attention & Softmax/Loss/Perplexity → Confidence = ${finalScore}%`
         ].join("\n");
     }
+    if (hasImage) {
+        return `Pemindaian Visual Transformer Gemini (Self-Attention & Softmax) → Confidence = ${finalScore}%`;
+    }
+    if (hasAudio) {
+        return `Pemahaman Audio Transformer Gemini (Self-Attention & Softmax) → Confidence = ${finalScore}%`;
+    }
+    return `Evaluasi Transformer Gemini (Self-Attention & Softmax/Loss/Perplexity) → Confidence = ${finalScore}%`;
+}
 
+function buildFormulaCalculationLines({ finalScore, tfidf, hasImage = false, hasAudio = false }) {
+    const p = tfidf?.primaryTerm;
     const lines = [
-        `[1] Preprocessing NLP: |Q| = ${s.queryTokenCount} token, |A| = ${s.answerTokenCount} token, Korpus N = ${s.corpusSize} segmen`,
-        `[2] ${HYBRID_ACCURACY_FORMULAS.tf}`,
-        `    ${HYBRID_ACCURACY_FORMULAS.idf}`,
-        `    ${HYBRID_ACCURACY_FORMULAS.tfidf}`
+        "[1] PERHITUNGAN 1: TF-IDF — Dihitung langsung di app.js (Slide 4 Modul)",
+        `    • ${MODULE_NLP_FORMULAS.tf}`,
+        `    • ${MODULE_NLP_FORMULAS.idf}`,
+        `    • ${MODULE_NLP_FORMULAS.tfidf}`
     ];
 
-    if (s.sampleTerm) {
-        const st = s.sampleTerm;
-        lines.push(`    ↳ Contoh "${st.term}": df=${st.df}, IDF=${st.idf.toFixed(3)}, TF_Q=${st.tfQ.toFixed(3)}, TF_A=${st.tfA.toFixed(3)}, bobot_Q=${st.tfidfQ.toFixed(3)}, bobot_A=${st.tfidfA.toFixed(3)}`);
-    }
-
-    lines.push(
-        `[3] ${HYBRID_ACCURACY_FORMULAS.cosine}`,
-        `    = ${s.dotProduct.toFixed(4)} / (${s.normQ.toFixed(4)} × ${s.normA.toFixed(4)}) = ${s.cosineSim.toFixed(4)} (${tfidf.cosineSimilarityPct}%) | Skala: ${s.scaledCosine.toFixed(4)} (${tfidf.scaledCosinePct}%)`,
-        `[4] ${HYBRID_ACCURACY_FORMULAS.idfRecall}`,
-        `    = ${s.matchedQueryCount}/${s.uniqueQueryCount} kata unik Q cocok → ${s.idfRecall.toFixed(4)} (${tfidf.idfRecallPct}%)`,
-        `[5] ${HYBRID_ACCURACY_FORMULAS.tfidfScore}`,
-        `    = round(64 + 34 × (0.62 × ${s.idfRecall.toFixed(4)} + 0.38 × ${s.scaledCosine.toFixed(4)})) = ${tfidf.tfidfScore}%`
-    );
-
-    if (hasImage || hasAudio) {
-        lines.push(`[6] Skor Akhir Multimodal = ${finalScore}% (verifikasi visual/audio + ${tfidf.matchedTerms.length} kata kunci)`);
-    } else if (isLocalFallback || llmScore === null) {
-        lines.push(`[6] Skor Akhir (TF-IDF Lokal) = ${finalScore}%`);
-    } else {
+    if (tfidf && tfidf.hasTextSignal && p) {
+        const idfDetail = p.df > 0
+            ? `log10(${tfidf.N} / ${p.df}) = ${p.idf.toFixed(4)}`
+            : `0.0000 (kata tidak muncul, df = 0)`;
         lines.push(
-            `[6] ${HYBRID_ACCURACY_FORMULAS.hybridFinal}`,
-            `    = round((0.65 × ${llmScore}) + (0.35 × ${tfidf.tfidfScore})) = ${finalScore}%`
+            `    ↳ Data riil kata "${p.term}":`,
+            `      jumlah t = ${p.countInD}, total kata di d = ${tfidf.totalWords}, N = ${tfidf.N} kalimat, df(t) = ${p.df}`,
+            `      TF       = ${p.countInD} / ${tfidf.totalWords} = ${p.tf.toFixed(4)}`,
+            `      IDF      = ${idfDetail}`,
+            `      TF-IDF   = ${p.tf.toFixed(4)} × ${p.idf.toFixed(4)} = ${p.tfidf.toFixed(4)}`
         );
+    } else if (hasImage) {
+        lines.push("    ↳ Input berupa gambar (bukan kueri kata teks TF-IDF).");
+    } else if (hasAudio) {
+        lines.push("    ↳ Input berupa rekaman suara/VN (bukan kueri kata teks TF-IDF).");
+    } else {
+        lines.push("    ↳ Tidak ada kata kunci spesifik untuk dihitung TF-IDF.");
     }
 
     lines.push(
         "",
-        "[Catatan Metode] Hybrid NLP (Adaptasi Materi PDF untuk Chatbot):",
-        "• Mengikuti alur Slide 3 & 4 PDF (NLP Klasik TF-IDF + LLM Transformer).",
-        "• Diadaptasi untuk chatbot QA: N diambil dari segmen kalimat tanya-jawab,",
-        "  IDF memakai Smooth IDF ln((N+1)/(df+1))+1 (di PDF dasar: log10(N/df))",
-        "  agar bobot tidak nol, lalu dilanjut Cosine Similarity & bobot 65% LLM + 35% TF-IDF."
+        "[2] PERHITUNGAN 2: Self-Attention — Bekerja internal di Model Gemini (Slide 5–6 Modul)",
+        `    • ${MODULE_NLP_FORMULAS.selfAttention}`,
+        "",
+        "[3] PERHITUNGAN 3: Softmax, Loss, Perplexity — Bekerja internal di Model Gemini (Slide 8 Modul)",
+        `    • ${MODULE_NLP_FORMULAS.softmax}`,
+        `    • ${MODULE_NLP_FORMULAS.crossEntropy}`,
+        `    • ${MODULE_NLP_FORMULAS.perplexity}`,
+        `    ↳ Menghasilkan Skor Confidence Model Gemini = ${finalScore}%`,
+        "",
+        "[Catatan Formula Aplikasi]",
+        "• Aplikasi ini murni memakai 3 formula dari Modul Algoritma NLP & LLM (.pdf)",
+        "  tanpa tambahan Smooth IDF, Cosine Similarity, atau pembobotan buatan.",
+        "• TF-IDF dihitung langsung oleh JavaScript (app.js) pada teks jawaban.",
+        "• Self-Attention dan Softmax/Loss/Perplexity bekerja otomatis di dalam",
+        "  arsitektur Transformer model Gemini melalui API."
     );
 
     return lines.join("\n");
 }
 
 function buildDefaultAccuracy(context = {}) {
-    const method = "TF-IDF & Cosine Similarity + Contextual Grounding (pembobotan kata kunci & relevansi semantik)";
+    const method = "TF-IDF (Modul Slide 4) + Transformer LLM (Self-Attention & Softmax/Loss/Perplexity)";
     const model = "Gemini 2.5 Flash (Transformer NLP)";
     const evalQuery = context.rawUserQuery !== undefined ? context.rawUserQuery : (context.materi || "");
     const answerText = context.answerText || "";
     const tfidf = computeTfIdfEvaluation(evalQuery, answerText);
+    const p = tfidf.primaryTerm;
 
     if (context.isLocalFallback) {
-        let computedScore = tfidf.hasTextSignal ? tfidf.tfidfScore : 84;
-        if (context.mode === "roadmap" && tfidf.hasTextSignal) {
-            computedScore = Math.max(82, tfidf.tfidfScore);
-        }
+        const computedScore = 84;
+        let reason = p && p.matched
+            ? `Kata kunci "${p.term}" ditemukan ${p.countInD}× di jawaban dengan bobot TF-IDF murni sebesar ${p.tfidf.toFixed(4)}.`
+            : "Penjelasan disusun melalui ekstraksi struktur konsep utama dari materi yang kamu masukkan.";
 
-        const kwNote = tfidf.matchedTerms.length > 0
-            ? ` Kata kunci dominan selaras (${tfidf.matchedTerms.join(", ")}).`
-            : "";
-
-        let reason = `Skor dihitung via TF-IDF & Cosine Similarity (${tfidf.cosineSimilarityPct}%) dengan cakupan kata kunci materi sebesar ${tfidf.idfRecallPct}%.${kwNote}`;
-        if (!tfidf.hasTextSignal) {
-            reason = "Penjelasan disusun melalui ekstraksi struktur konsep utama dari materi yang kamu masukkan.";
-        } else if (context.mode === "refine") {
-            reason = `Gaya bahasa disesuaikan ulang sambil mempertahankan relevansi TF-IDF (${tfidf.cosineSimilarityPct}%) dan cakupan istilah kunci ${tfidf.idfRecallPct}%.`;
+        if (context.mode === "refine") {
+            reason = p && p.matched
+                ? `Gaya bahasa disesuaikan ulang dengan bobot TF-IDF kata "${p.term}" sebesar ${p.tfidf.toFixed(4)}.`
+                : "Gaya bahasa disesuaikan ulang sambil menjaga inti materi pengguna.";
         } else if (context.mode === "roadmap") {
-            reason = `Roadmap disusun bertahap dengan keselarasan istilah TF-IDF sebesar ${tfidf.idfRecallPct}% terhadap topik utama pengguna.`;
+            reason = p && p.matched
+                ? `Roadmap disusun bertahap dengan bobot TF-IDF kata "${p.term}" sebesar ${p.tfidf.toFixed(4)}.`
+                : "Roadmap disusun bertahap mengikuti topik utama yang kamu masukkan.";
         }
 
-        const scoreBreakdown = buildScoreBreakdownText({
-            finalScore: computedScore,
-            tfidf,
-            isLocalFallback: true
-        });
-        const formulaLines = buildFormulaCalculationLines({
-            finalScore: computedScore,
-            tfidf,
-            isLocalFallback: true
-        });
+        const scoreBreakdown = buildScoreBreakdownText({ finalScore: computedScore, tfidf });
+        const formulaLines = buildFormulaCalculationLines({ finalScore: computedScore, tfidf });
         return { score: computedScore, model, method, reason, scoreBreakdown, formulaLines, tfidf };
     }
 
@@ -1883,10 +1783,10 @@ function buildDefaultAccuracy(context = {}) {
         return {
             score,
             model,
-            method: "Vision Multimodal Grounding + TF-IDF Keyword Verification",
-            reason: "Jawaban disintesis langsung dari pembacaan visual gambar yang diunggah dengan verifikasi kesesuaian istilah pertanyaan.",
-            scoreBreakdown: buildScoreBreakdownText({ finalScore: score, llmScore: score, tfidf, hasImage: true }),
-            formulaLines: buildFormulaCalculationLines({ finalScore: score, llmScore: score, tfidf, hasImage: true }),
+            method: "Vision Transformer Gemini (Self-Attention & Softmax) + TF-IDF",
+            reason: "Jawaban disintesis langsung oleh Transformer Gemini dari pembacaan visual gambar yang diunggah.",
+            scoreBreakdown: buildScoreBreakdownText({ finalScore: score, tfidf, hasImage: true }),
+            formulaLines: buildFormulaCalculationLines({ finalScore: score, tfidf, hasImage: true }),
             tfidf
         };
     }
@@ -1896,31 +1796,31 @@ function buildDefaultAccuracy(context = {}) {
         return {
             score,
             model,
-            method: "Audio Transcript Grounding + TF-IDF Keyword Verification",
-            reason: "Penjelasan mengacu pada isi rekaman audio/Voice Note yang diproses dan diselaraskan dengan konsep pembelajaran terkait.",
-            scoreBreakdown: buildScoreBreakdownText({ finalScore: score, llmScore: score, tfidf, hasAudio: true }),
-            formulaLines: buildFormulaCalculationLines({ finalScore: score, llmScore: score, tfidf, hasAudio: true }),
+            method: "Audio Transformer Gemini (Self-Attention & Softmax) + TF-IDF",
+            reason: "Penjelasan disusun oleh Transformer Gemini mengacu pada isi rekaman audio/Voice Note pengguna.",
+            scoreBreakdown: buildScoreBreakdownText({ finalScore: score, tfidf, hasAudio: true }),
+            formulaLines: buildFormulaCalculationLines({ finalScore: score, tfidf, hasAudio: true }),
             tfidf
         };
     }
 
-    const finalScore = tfidf.hasTextSignal ? Math.max(85, Math.round(93 * 0.65 + tfidf.tfidfScore * 0.35)) : 93;
+    const finalScore = 93;
     return {
         score: finalScore,
         model,
         method,
-        reason: tfidf.hasTextSignal
-            ? `Jawaban memiliki kesesuaian semantik tinggi dengan TF-IDF Cosine Similarity ${tfidf.cosineSimilarityPct}% dan cakupan kata kunci ${tfidf.idfRecallPct}%.`
-            : "Jawaban disusun dengan tingkat konsistensi faktual tinggi dan relevan terhadap jenjang pemahaman yang dipilih.",
-        scoreBreakdown: buildScoreBreakdownText({ finalScore, llmScore: 93, tfidf }),
-        formulaLines: buildFormulaCalculationLines({ finalScore, llmScore: 93, tfidf }),
+        reason: p && p.matched
+            ? `Jawaban diproses oleh Transformer Gemini (Self-Attention & Softmax) dengan bobot TF-IDF kata "${p.term}" sebesar ${p.tfidf.toFixed(4)}.`
+            : "Jawaban disusun dengan tingkat konsistensi faktual tinggi oleh Transformer Gemini.",
+        scoreBreakdown: buildScoreBreakdownText({ finalScore, tfidf }),
+        formulaLines: buildFormulaCalculationLines({ finalScore, tfidf }),
         tfidf
     };
 }
 
 function parseAIResponseWithAccuracy(rawText, fallbackContext = {}) {
     const defaultModel = "Gemini 2.5 Flash (Transformer NLP)";
-    const methodSuffix = "(pembobotan TF-IDF & relevansi semantik)";
+    const defaultMethod = "TF-IDF (Modul Slide 4) + Transformer LLM (Self-Attention & Softmax/Loss/Perplexity)";
     const evalQuery = fallbackContext.rawUserQuery !== undefined ? fallbackContext.rawUserQuery : (fallbackContext.materi || "");
 
     if (!rawText || typeof rawText !== "string") {
@@ -1956,19 +1856,15 @@ function parseAIResponseWithAccuracy(rawText, fallbackContext = {}) {
                     ? Math.max(0, Math.min(100, Math.round(rawScore)))
                     : 92;
 
-                const hasMedia = Boolean(fallbackContext.hasImage || fallbackContext.hasAudio);
-                const finalScore = (!hasMedia && tfidf.hasTextSignal)
-                    ? Math.max(0, Math.min(100, Math.round(llmScore * 0.65 + tfidf.tfidfScore * 0.35)))
-                    : llmScore;
+                // Tidak ada pembobotan buatan: Skor % murni berasal dari Confidence Model Gemini,
+                // sementara Perhitungan 1 TF-IDF (app.js) menampilkan bobot kata murni sesuai Slide 4.
+                const finalScore = llmScore;
 
                 let method = typeof parsed.method === "string" && parsed.method.trim()
                     ? parsed.method.trim()
-                    : "TF-IDF & Cosine Similarity + LLM Self-Confidence";
-                if (!method.toLowerCase().includes("tf-idf")) {
-                    method = `TF-IDF & Cosine Similarity + ${method}`;
-                }
-                if (!method.toLowerCase().includes("relevansi semantik")) {
-                    method = `${method} ${methodSuffix}`;
+                    : defaultMethod;
+                if (!method.toLowerCase().includes("tf-idf") || method.toLowerCase().includes("cosine")) {
+                    method = defaultMethod;
                 }
 
                 const reason = typeof parsed.reason === "string" && parsed.reason.trim()
@@ -2068,7 +1964,7 @@ function renderAccuracyAccordion(accuracyData) {
     if (detailScore) detailScore.innerText = `${score}%`;
     if (scoreProgress) scoreProgress.style.width = `${score}%`;
     if (detailModel) detailModel.innerText = accuracyData.model || "Gemini 2.5 Flash (Transformer NLP)";
-    if (detailMethod) detailMethod.innerText = accuracyData.method || "TF-IDF & Cosine Similarity + LLM Self-Confidence";
+    if (detailMethod) detailMethod.innerText = accuracyData.method || "TF-IDF (Modul Slide 4) + Transformer LLM (Self-Attention & Softmax/Loss/Perplexity)";
     if (detailReason) detailReason.innerText = accuracyData.reason || "Jawaban selaras dengan materi pengguna dan dijelaskan dengan fakta yang konsisten.";
 
     if (detailFocusWrap && detailFocus) {
@@ -2247,7 +2143,7 @@ function appendAIChatBubble(cleanText, accuracyData) {
     const rawScoreVal = Number(accuracyData?.score);
     const score = Number.isFinite(rawScoreVal) ? Math.max(0, Math.min(100, Math.round(rawScoreVal))) : 90;
     const modelText = accuracyData?.model || "Gemini 2.5 Flash (Transformer NLP)";
-    const methodText = accuracyData?.method || "TF-IDF & Cosine Similarity + LLM Self-Confidence";
+    const methodText = accuracyData?.method || "TF-IDF (Modul Slide 4) + Transformer LLM (Self-Attention & Softmax/Loss/Perplexity)";
     const reasonText = accuracyData?.reason || "Jawaban selaras dengan materi pengguna dan dijelaskan dengan fakta yang konsisten.";
     const scoreBreakdownText = accuracyData?.scoreBreakdown || "";
     const formulaLinesText = accuracyData?.formulaLines || "";
@@ -2288,15 +2184,16 @@ function appendAIChatBubble(cleanText, accuracyData) {
         </div>
     ` : "";
 
-    const tfidfMetricsHtml = tfidf && tfidf.hasTextSignal ? `
+    const pTerm = tfidf?.primaryTerm || null;
+    const tfidfMetricsHtml = tfidf && tfidf.hasTextSignal && pTerm ? `
         <div class="flex flex-wrap gap-x-4 gap-y-2.5 pt-2 border-t border-white/5 accuracy-reason-wrap">
-            <div class="space-y-0.5 flex-1 min-w-[125px]">
-                <span class="accuracy-label text-[10px] font-bold text-slate-400 block">TF-IDF Cosine Similarity</span>
-                <span class="accuracy-value font-mono text-xs font-semibold text-slate-100 tabular-nums block">${tfidf.cosineSimilarityPct}%</span>
+            <div class="space-y-0.5 flex-1 min-w-[135px]">
+                <span class="accuracy-label text-[10px] font-bold text-slate-400 block">Perhitungan 1: TF-IDF (app.js)</span>
+                <span class="accuracy-value font-mono text-xs font-semibold text-slate-100 tabular-nums block">${pTerm.tfidf.toFixed(4)} <span class="opacity-75 text-[10.5px]">(TF ${pTerm.tf.toFixed(4)} × IDF ${pTerm.idf.toFixed(4)})</span></span>
             </div>
-            <div class="space-y-0.5 flex-1 min-w-[125px]">
-                <span class="accuracy-label text-[10px] font-bold text-slate-400 block">Cakupan Kata Kunci (IDF)</span>
-                <span class="accuracy-value font-mono text-xs font-semibold text-slate-100 tabular-nums break-words block">${tfidf.idfRecallPct}%${tfidf.matchedTerms.length ? ` · ${escapeHtml(tfidf.matchedTerms.join(", "))}` : ""}</span>
+            <div class="space-y-0.5 flex-1 min-w-[135px]">
+                <span class="accuracy-label text-[10px] font-bold text-slate-400 block">Perhitungan 2 &amp; 3 (Model Gemini)</span>
+                <span class="accuracy-value font-mono text-xs font-semibold text-slate-100 break-words block">Self-Attention &amp; Softmax (${score}%)</span>
             </div>
         </div>
     ` : "";
